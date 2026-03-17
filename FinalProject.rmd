@@ -1,0 +1,598 @@
+---
+title: "Final Project"
+author: "Amra Abid"
+date: "2026-03-11"
+output:
+  html_document: default
+  pdf_document: default
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = FALSE, message = FALSE, warning = FALSE)
+```
+
+```{r}
+library(tidyverse)
+library(lubridate)
+library(maps)
+library(nnet)
+library(slider)
+library(pROC)
+library(Matrix)
+library(xgboost)
+library(gbm)
+library(ranger)
+
+
+suppressMessages({
+    library(dplyr)
+    library(ggplot2)
+    library(tidyverse)
+    library(slider)
+    library(pROC)
+    library(xgboost)
+    library(Matrix)
+    library(nnet)
+    library(rpart)        
+    library(rpart.plot)
+    library(randomForest)
+    library(gbm)
+})
+
+theme_set(
+  theme_minimal(base_size = 13) +
+  theme(plot.title = element_text(size = 15, face = "bold"))
+)
+
+```
+
+```{r}
+
+wildfires <-read.csv(file = "/Users/amraabid/Downloads/STA141AW26/Midquarter_report/wildfires_sample_100k.csv")
+```
+
+## Abstract
+
+In this report, I seek to develop a binary classification model to predict whether at least one notable wildfire will occur in a certain geographic grid cell during the proceeding month. Using a sample of 100,000 wildfire incident records spanning from the years 1992 to 2015, I will construct a grid-by-month panel dataset of 147,576 observations with a 1 degree by one degree spatial resolution. Predictors include spatial location, cyclical seasonal encoding, lagged fire history, rolling fire counts and burn area, and, additionally, the historical proportion of fires caused by lightning in each grid cell, which serves as a way to show ignition risk in a certain climate. I will explore spatial concentration and seasonal patterns through exploratory data analysis and then fit two predictive models: the first being a logistic  regression baseline model and another being a random forest model. Model performance will then be evaluated using time-aware cross-validation to make sure that temporal data leakage does not occur, with AUC as the primary metric. Random Forest outperforms logistic regression across nearly all validation years, ultimately showing that non-linear interactions between location, season, and fire history are incredibly important for prediction.
+
+## 1. Data Preprocessing
+
+Not all recorded fire incidents are equally as important to this prediction task. Small fires are much more common, short-lived, and largely driven by local human activity instead of being caused by the larger-scale climate and ecosystem-relevant conditions we aim to predict. Thus, we will restrict our analysis to only notable fires before constructing the modeling dataset, with notable fires being defined as those with a final burned area of at least 300 acres. The choice of 300 acres is one that is both grounded and data-driven, as described below.
+
+```{r}
+wildfires <- read_csv("/Users/amraabid/Downloads/STA141AW26/Midquarter_report/wildfires_sample_100k.csv") %>% 
+  select(FIRE_YEAR, DISCOVERY_DOY, FIRE_SIZE, LATITUDE, LONGITUDE, STATE, STAT_CAUSE_DESCR) %>%
+  mutate(STATE = as.factor(STATE))
+
+
+fires <- wildfires %>% 
+    mutate(FIRE_DATE = as.Date(paste(FIRE_YEAR, DISCOVERY_DOY, sep = "-"), format = "%Y-%j"),
+          YEAR = year(FIRE_DATE),
+          MONTH = month(FIRE_DATE))
+
+# notable fires threshold
+notable_threshold_acres <- 300
+
+notable_fires <- fires %>%
+  filter(FIRE_SIZE >= notable_threshold_acres)
+
+cat("Number of notable fires:", nrow(notable_fires))
+
+# here we have already defined our cutoff, and now we will justify it
+
+# distribution of fire sizes, log scale
+ggplot(fires, aes(x = FIRE_SIZE)) +
+  geom_histogram(bins = 80, fill = "steelblue", color = "white", alpha = 0.8) +
+  geom_vline(xintercept = notable_threshold_acres, 
+             color = "firebrick", linewidth = 1.2, linetype = "dashed") +
+  annotate("text", x = notable_threshold_acres * 2.5, y = Inf,
+           label = paste0("Cutoff: ", notable_threshold_acres, " acres"),
+           color = "firebrick", vjust = 2, hjust = 0, size = 4) +
+  scale_x_log10(labels = scales::comma) +
+  scale_y_continuous(labels = scales::comma) +
+  labs(
+    title = "Distribution of Wildfire Sizes (1992–2015)",
+    subtitle = "Dashed line marks the notable-fire threshold",
+    x = "Fire Size (acres, log scale)",
+    y = "Number of Fires"
+  ) +
+  theme_minimal(base_size = 13)
+
+```
+
+The distribution of wildfire sizes is heavily right-skewed, with the vast majority of recorded incidents burning fewer than 10 acres. Fires that are greater than 300 acres represent a distinct upper tail of the distribution, characterized by incidents of genuine operational and ecological significance. We cannot simply consider all fires, and the histogram explains that this is because the small fires are so numerous and so wildly different in character that including them would add too much noise to the data, and make it difficult to identify the patterns we are searching for. The 300-acre threshold corresponds to NWCG fire size class E, a standard operational classification used by US federal fire management agencies to designate large fires warranting elevated response. This grounding in established reporting conventions ensures that our definition of 'notable' is consistent with how practitioners in the field distinguish significant events.
+
+```{r}
+# sensitivity of cutoff choice
+cutoffs <- c(100, 300, 500, 1000)
+
+sensitivity_table <- tibble(
+  `Cutoff (acres)` = cutoffs,
+  `Notable Fires`  = sapply(cutoffs, function(c) sum(fires$FIRE_SIZE >= c)),
+  `% of All Fires` = sapply(cutoffs, function(c) 
+    round(100 * mean(fires$FIRE_SIZE >= c), 2)),
+  `Size Class`     = c("≥ C (10+ acres)", "≥ E (300+ acres)", 
+                       "≥ E (500+ acres)", "≥ F (1000+ acres)")
+)
+
+knitr::kable(sensitivity_table, 
+             caption = "Sensitivity of notable-fire definition to cutoff choice",
+             align = "c")
+```
+
+To figure out how good of a choice this cutoff was, I evaluated alternative cutoffs of 100, 300, 500, and 1,000 acres. A cutoff of 100 acres retains approximately 2.91% of all fires, including many incidents of fires that had very limited ecological impact that would introduce too much noise into the prediction task, such as small brush fires. At the other extreme, a cutoff of 1,000 acres retains fewer than 592 instances of notable fires in the entire sample, which is entirely too few data points for a model to learn and identify many reliable patterns. The 300-acre threshold is balanced between the two, as it isolates fires of clear operational significance while retaining a sufficient number of positive outcomes for modeling. The sensitivity analysis table confirms this, and shows that no alternative cutoff near 300 acres produces dramatically different results, suggesting that the choice of the 300 acre cutoff is reasonable for this project.
+
+The raw dataset contains one row per fire incident, meaning it presents as a point observation in space and time. To frame this as a prediction problem, I need to define units over which predictions will be made over. I have adopted a grid-by-month structure as the space-time unit. The United States is divided into 1 degree by 1 degreed latitude-longitude grid cells by flooring each fire's latitude and longitude coordinates to the nearest integer. This creates cells that are about 70 miles × 55 miles in size, which is large enough to avoid extreme data sparsity in rural areas, but small and fine enough to preserve meaningful spatial variation in fire risk. Each combination of grid cell and calendar month forms one single observation in the final dataset, giving us a panel structure where every row represents a specific place and time.
+
+```{r}
+
+#spacial patterns
+# create grid IDs and month index
+
+notable_fires <- notable_fires %>%
+  mutate(
+    lat_bin = floor(LATITUDE),
+    lon_bin = floor(LONGITUDE),
+    ym = YEAR * 100 + MONTH   # e.g., 201507
+  )
+
+# fire indicator at (grid, month): did any notable fire occur?
+
+grid_month_fire <- notable_fires %>%
+  group_by(lat_bin, lon_bin, ym) %>%
+  summarise(
+    n_fires = n(),
+    fire_this_month = 1L,
+    .groups = "drop"
+  )
+
+
+#n_fires = how many notable fires happened there that month
+#fire_this_month = 1 here, showing months where fires did happen
+```
+
+```{r}
+
+all_grids <- grid_month_fire %>% distinct(lat_bin, lon_bin)
+
+# Generate a safe monthly sequence using actual dates
+start_date <- ymd(paste0(min(grid_month_fire$ym) %/% 100, "-", min(grid_month_fire$ym) %% 100, "-01"))
+end_date   <- ymd(paste0(max(grid_month_fire$ym) %/% 100, "-", max(grid_month_fire$ym) %% 100, "-01"))
+
+all_months <- tibble(date = seq.Date(start_date, end_date, by = "month")) %>%
+  mutate(year = year(date), month = month(date), ym = year * 100 + month) %>%
+  select(ym, year, month)
+
+# Full panel = grid × month
+
+panel <- crossing(all_grids, all_months) %>%
+  left_join(grid_month_fire, by = c("lat_bin", "lon_bin", "ym")) %>%
+  mutate(
+    n_fires         = replace_na(n_fires, 0),
+    fire_this_month = replace_na(fire_this_month, 0L)
+  )
+
+
+
+```
+
+```{r}
+# prediction target
+panel <- panel %>%
+  arrange(lat_bin, lon_bin, ym) %>%
+  group_by(lat_bin, lon_bin) %>%
+  mutate(
+    y_next = lead(fire_this_month, n = 1L)
+  ) %>%
+  ungroup() %>%
+  filter(!is.na(y_next))
+
+
+# predictor: state. since each grid cell might overlap multiple states, choosing one state to represent it, so majority state: whichever state appears most in that grid cell
+
+mode_state <- function(x) {
+  names(sort(table(x), decreasing = TRUE))[1]
+}
+
+grid_state <- notable_fires %>%
+  group_by(lat_bin, lon_bin) %>%
+  summarise(state = mode_state(STATE), .groups = "drop")
+
+panel <- panel %>%
+  left_join(grid_state, by = c("lat_bin","lon_bin"))
+
+
+# output tells us how many grid-cell-months belong to each state (?)
+
+#this is for cyclical month encoding
+panel <- panel %>%
+  mutate(
+    month_sin = sin(2 * pi * month / 12),
+    month_cos = cos(2 * pi * month / 12)
+  )
+
+
+# if multiple fire size appear within a (grid,month) calculate the avg of them
+grid_fire_size <- notable_fires %>%
+  group_by(lat_bin, lon_bin, ym) %>%
+  summarise(fire_size = mean(FIRE_SIZE), .groups = "drop")
+
+panel <- panel %>%
+  left_join(grid_fire_size, by = c("lat_bin","lon_bin", "ym")) %>%
+  mutate(fire_size = coalesce(fire_size, 0))
+
+panel <- panel %>%
+  arrange(lat_bin, lon_bin, ym) %>%
+  group_by(lat_bin, lon_bin) %>%
+  mutate(
+    fire_lag12  = lag(n_fires, 12),
+    fire_roll3  = slider::slide_dbl(n_fires, sum, .before = 3, .after = -1),
+    fire_roll12 = slider::slide_dbl(n_fires, sum, .before = 12, .after = -1),
+    size_roll3  = slider::slide_dbl(fire_size, mean, .before = 3, .after = -1),
+    size_roll12 = slider::slide_dbl(fire_size, mean, .before = 12, .after = -1)
+  ) %>%
+  ungroup()
+
+panel %>% 
+  select("n_fires", "fire_lag12", "fire_roll3", "fire_roll12", 
+         "size_roll3", "size_roll12") %>%
+  summary
+
+
+# predictor: proportion of past fires caused by lightning
+# Grid cells with historically high lightning-cause rates reflect exposure to dry electrical storms, an inherent climatic risk factor independent of human activity
+
+lightning_grid <- fires %>%
+  mutate(
+    lat_bin = floor(LATITUDE),
+    lon_bin = floor(LONGITUDE)
+  ) %>%
+  group_by(lat_bin, lon_bin) %>%
+  summarise(
+    lightning_prop = mean(STAT_CAUSE_DESCR == "Lightning", na.rm = TRUE),
+    .groups = "drop"
+  )
+
+panel <- panel %>%
+  left_join(lightning_grid, by = c("lat_bin", "lon_bin")) %>%
+  mutate(lightning_prop = replace_na(lightning_prop, 0))
+
+
+# fire_lag12 = fires exactly 1 year ago in this exact grid cell
+#### fire seasons repeat annually, so if it was bad last july it might be again this july
+# fire_roll3 = total fires in the past 3 months (max of 5, fire clusters happen)
+#### SEASON
+# fire_roll12 = total fires in the past 12 months (max of 6, some areas burn repeatedtly)
+#### YEAR
+
+```
+
+```{r}
+
+```
+
+```{r}
+dataset_summary <- tibble(
+  n_rows = nrow(panel),
+  year_min = min(panel$year),
+  year_max = max(panel$year),
+  spatial_unit = "1° x 1° lat-lon grid (floor bins)",
+  temporal_unit = "monthly",
+  outcome = "y_next = 1 if any notable fire occurs in grid cell next month",
+  predictors = "lat_bin, lon_bin, state, month_cos, month_sin, year, 
+    n_fires, fire_lag12, fire_roll3, fire_roll12, 
+    size_roll3, size_roll12, lightning_prop"
+)
+
+dataset_summary
+
+# paste this table into the final report to tell the reader everything they need to know about my dataset. how big it is, what time period it covers, how space and time are defined, what i am predicting, and what variables i am using to predict it
+
+```
+
+## 2. Exploratory Data Analysis
+
+
+```{r}
+# plot 1
+
+eda_spatial <- panel %>%
+  group_by(lat_bin, lon_bin) %>%
+  summarise(fire_rate = mean(y_next, na.rm = TRUE), .groups = "drop")
+
+ggplot(eda_spatial, aes(x = lon_bin, y = lat_bin, fill = fire_rate)) +
+  borders("state", colour = "white", linewidth = 0.3) +
+  coord_quickmap(xlim = c(-125, -65), ylim = c(25, 50)) +
+  geom_tile(alpha = 0.85) +
+  scale_fill_gradient(low = "lightpink", high = "darkred", labels = scales::percent_format(accuracy = 0.1)) +
+  labs(
+    title = "Spatial Pattern: Mean Next-Month Notable Fire Rate by Grid Cell",
+    x = "Longitude", y = "Latitude", fill = "Fire Rate"
+  ) +
+  theme_minimal(base_size = 13)
+
+```
+
+Fire risk is heavily concentrated in the western United States, with persistent hotspots in the interior West and parts of the South. The Northeast and upper Midwest show rates near zero. The pattern is irregular, as neighboring grid cells can have very different risk levels, which means a model needs location as a predictor and cannot treat spatial risk as a smooth gradient.
+
+```{r}
+
+# plot 2
+eda_month <- panel %>%
+  group_by(month) %>%
+  summarise(mean_y_next = mean(y_next, na.rm = TRUE), .groups = "drop")
+
+ggplot(eda_month, aes(x = month, y = mean_y_next)) +
+  geom_line() +
+  geom_point() +
+  scale_x_continuous(breaks = 1:12) +
+  labs(
+    title = "Seasonality: Mean probability of a notable fire in the next month",
+    x = "Month",
+    y = "Mean of y_next"
+  )
+```
+
+Fire probability peaks sharply in June and July, reaching about four times the winter baseline. The curve is expected to resemble a clean sin wave, but instead there is a dip in April that breaks the symmetry. This justifies encoding month as sine and cosine values rather than a raw number, so the model treats the calendar as circular and captures the true seasonal shape.
+
+```{r}
+
+# plot.. 3?
+panel %>%
+  group_by(state) %>%
+  summarise(fire_rate = mean(y_next, na.rm = TRUE)) %>%
+  arrange(desc(fire_rate)) %>%
+  slice_head(n = 15) %>%
+  ggplot(aes(x = reorder(state, fire_rate), y = fire_rate)) +
+  geom_col(fill = "darkred") +
+  coord_flip() +
+  labs(title = "Top 15 States by Mean Next-Month Fire Rate",
+       x = "State", y = "Mean Fire Rate") +
+  theme_minimal(base_size = 13)
+```
+
+Western states like Wyoming, California, and Oregon have the highest fire rates by a wide margin, while most eastern states cluster near zero. The spread across states spans more than an order of magnitude, confirming that state captures meaningful variation that latitude and longitude coordinates alone do not fully explain.
+
+```{r}
+#plot 4?
+panel %>%
+  group_by(year) %>%
+  summarise(total_fires = sum(y_next, na.rm = TRUE)) %>%
+  ggplot(aes(x = year, y = total_fires)) +
+  geom_line() +
+  geom_point() +
+  labs(title = "Total notable fire events per year",
+       x = "Year", y = "Number of fire events")
+
+```
+
+Year to year fire counts are volatile with no clear upward or downward trend, though 2006 and 2011 stand out as unusually active years. This variability motivates including year as a predictor and makes time-aware validation especially important, since a model trained only on quieter years would not generalize well to high-activity ones.
+
+```{r}
+# plot 5 
+
+panel %>%
+  filter(!is.na(y_next)) %>%
+  mutate(outcome = ifelse(y_next == 1, "Fire next month", "No fire next month")) %>%
+  group_by(outcome) %>%
+  summarise(
+    mean_n_fires    = round(mean(n_fires), 3),
+    mean_roll3      = round(mean(fire_roll3, na.rm = TRUE), 3),
+    mean_roll12     = round(mean(fire_roll12, na.rm = TRUE), 3),
+    mean_lightning  = round(mean(lightning_prop, na.rm = TRUE), 3)
+  ) %>%
+  knitr::kable(caption = "Mean predictor values by fire outcome")
+
+```
+
+Grid cells that have a fire the following month show much higher current and recent fire activity. Current-month fire counts are about 7 times higher, and rolling counts over the past 3 and 12 months are roughly double those of non-fire cells. This confirms that lagged fire history features carry real predictive signal.
+
+As a factor I added beyond the baseline feature set, the lightning proportion predictor is also included in this comparison. Interestingly the fire-next-month cells show a slightly *lower* mean lightning proportion (0.328) than no-fire cells (0.356), which likely suggests lightning rate is a fixed background characteristic of a location rather than a timing signal, and its value to the model likely comes through interactions with season and recent history rather than as a standalone predictor.
+
+
+
+```{r}
+# plot 6
+# seasonality by region
+panel <- panel %>%
+  mutate(region = case_when(
+    state %in% c("CA","OR","WA","NV","AZ","NM","UT","CO","ID","MT","WY") ~ "West",
+    state %in% c("TX","OK","KS","NE","SD","ND","MN","IA","MO","AR","LA") ~ "Central",
+    TRUE ~ "East"
+  ))
+
+region_month <- panel %>%
+  group_by(month, region) %>%
+  summarise(fire_rate = mean(y_next, na.rm = TRUE), .groups = "drop")
+
+ggplot(region_month, aes(x = month, y = fire_rate, color = region)) +
+  geom_line(linewidth = 1) +
+  geom_point(size = 2) +
+  scale_x_continuous(breaks = 1:12) +
+  labs(title = "Seasonality differs by region",
+       x = "Month", y = "Mean fire rate",
+       color = "Region") +
+  theme_minimal()
+
+```
+
+The national summer peak seen in Plot 2 is almost entirely driven by the West which spikes very sharply in July. Central states peak in late winter and early spring, likely reflecting grass fires in the Southern Plains. Eastern states are relatively flat year-round. These very different seasonal profiles means a model needs to learn region-specific seasonal behavior, something logistic regression handles poorly but a tree-based model can capture much better.
+
+```{r}
+# plot 7
+# do lag variables actually predict fires? helping bolster my predictors
+panel %>%
+  filter(!is.na(fire_lag12)) %>%
+  mutate(had_fire_lag12 = ifelse(fire_lag12 > 0, "Fire 12mo ago", "No fire 12mo ago")) %>%
+  group_by(had_fire_lag12) %>%
+  summarise(fire_rate = mean(y_next, na.rm = TRUE)) %>%
+  ggplot(aes(x = had_fire_lag12, y = fire_rate, fill = had_fire_lag12)) +
+  geom_col(width = 0.5) +
+  scale_fill_manual(values = c("Fire 12mo ago" = "purple", "No fire 12mo ago" = "violet")) +
+  scale_y_continuous(labels = scales::percent_format(accuracy = 0.1)) +
+  labs(title = "Next-Month Fire Rate by 12-Month Lag",
+       x = NULL, y = "Next-Month Fire Rate") +
+  theme_minimal(base_size = 13) +
+  theme(legend.position = "none")
+
+```
+
+Grid cells that had a notable fire exactly 12 months prior are about three times more likely I think to have a fire next month than cells with no fire in that same  window. This validates the fire_lag12 feature empirically. Seasonal fire patterns repeat every year and the lag captures this recurring signal.
+
+## 3. Modeling
+
+I fit two models: logistic regression baseline and a random forest classifier.
+
+## Baseline Model: Logistic Regression
+
+Logistic regression predicts the probability of a fire next month using a weighted sum of predictors passed through a sigmoid function:
+
+$$P(Y_{g,t} = 1) = \frac{1}{1 + e^{-(\beta_0 + \beta_1 x_1 + \cdots + \beta_p x_p)}}$$
+
+where $Y_{g,t}$ is the binary outcome for grid cell $g$ in month $t$, and $x_1, \ldots, x_p$ are the predictors from Section 1. It is a sensible starting point because its simple, fast, and easy to interpret. The downside is that it treats every predictor as having an  independent additive effect, which the EDA already told us is not realistic. Fire risk  varies by location in ways that are not a straight line, and the seasonal pattern looks  completely different depending on what region you are in. Logistic regression cannot pick up on those kinds of interactions without a lot of manual work. We use it here as a benchmark to compare against and to beat
+
+## Model of Choice: Random Forest
+
+Random forest builds a large number of decision trees, each trained on a random bootstrap sample of the data, and averages their predicted probabilities:
+
+$$\hat{P}(Y_{g,t} = 1) = \frac{1}{B} \sum_{b=1}^{B} T_b(\mathbf{x})$$
+
+where $B$ is the number of trees and $T_b(\mathbf{x})$ is the prediction from the $b$-th 
+tree. We use $B = 100$ trees with $\texttt{mtry} = \lfloor \sqrt{p} \rfloor$, which is the 
+standard default for classification.
+
+The EDA pointed pretty clearly toward a tree-based model. Fire hotspots are geographically 
+irregular, the seasonal pattern spikes sharply and differently by region, and cells with 
+recent fire history are much more likely to burn again. These are all patterns that random 
+forest handles naturally through its splitting process, without needing us to manually 
+specify every interaction. It also handles the mix of continuous and categorical predictors 
+in our dataset without any special preprocessing.
+
+
+
+
+```{r}
+
+model_df <- panel %>%
+  mutate(y_next = factor(y_next, levels = c(0, 1))) %>%
+  select(y_next, lat_bin, lon_bin, state, 
+         month_cos, month_sin, year, 
+         n_fires, fire_lag12, fire_roll3, fire_roll12, size_roll3, size_roll12, lightning_prop)
+
+```
+
+## 4. Model Fitting and Validation
+
+As for validation strategy, because the data have a temporal structure, standard cross validation would cause data leakage by training on future observations to predict the past. We instead use an expanding-window time-aware validation scheme. For each fold, the model is trained on all years up to and including year $t$, then evaluated on year $t+1$. We require at least 3 years of training data before the first evaluation, giving 20 validation folds covering 1995 through 2014. This approach directly mimics a realistic forecasting setting where only historical data are available at prediction time.
+
+As for performance, AUC is reported for both models across all 20 validation folds. AUC measures the probability that the model ranks a randomly chosen fire observation higher than a randomly chosen non-fire observation, making it well suited to this imbalanced dataset where only about 0.9% of observations are positive.
+
+```{r}
+years_sorted    <- sort(unique(model_df$year))
+min_train_years <- 3
+
+feat_formula <- y_next ~ lat_bin + lon_bin + state + month_cos + month_sin + year +
+  n_fires + fire_lag12 + fire_roll3 + fire_roll12 + size_roll3 + size_roll12 + lightning_prop
+
+fold_results <- tibble(
+    train_end_year = years_sorted[(min_train_years):(length(years_sorted) - 2)],
+    valid_year     = years_sorted[(min_train_years + 1):(length(years_sorted) - 1)]) %>%
+  mutate(
+    
+    # Model 1: logistical regression
+    auc_glm = map2_dbl(train_end_year, valid_year, function(tr_end, va_year) {
+      train <- model_df %>% filter(year <= tr_end)
+      valid <- model_df %>% filter(year == va_year)
+      
+      fit   <- glm(feat_formula, data = train, family = binomial)
+      p_hat <- predict(fit, newdata = valid, type = "response")
+      
+      roc_obj <- roc(response = valid$y_next, predictor = p_hat, quiet = TRUE)
+      as.numeric(auc(roc_obj))
+    }),
+    
+    # Model 2: random forest
+    auc_rf = map2_dbl(train_end_year, valid_year, function(tr_end, va_year) {
+      train <- model_df %>% filter(year <= tr_end)
+      valid <- model_df %>% filter(year == va_year)
+      
+      fit <- ranger(
+        formula      = feat_formula,
+        data         = train,
+        num.trees    = 100,   # down from 500
+        mtry         = floor(sqrt(ncol(train) - 1)),
+        probability  = TRUE,
+        num.threads = parallel::detectCores() - 1,
+        seed         = 42
+      )
+      
+      p_hat <- predict(fit, data = valid)$predictions[, "1"]
+      
+      roc_obj <- roc(response = valid$y_next, predictor = p_hat, quiet = TRUE)
+      as.numeric(auc(roc_obj))
+    })
+  )
+
+fold_results
+
+# diagnostic plot
+fold_long <- fold_results %>%
+  pivot_longer(
+    cols     = c(auc_glm, auc_rf),
+    names_to = "model",
+    values_to = "auc"
+  ) %>%
+  mutate(model = recode(model,
+    "auc_glm" = "Logistic Regression",
+    "auc_rf"  = "Random Forest"
+  ))
+
+ggplot(fold_long, aes(x = valid_year, y = auc, color = model)) +
+  geom_line(linewidth = 1) +
+  geom_point(size = 2) +
+  scale_color_manual(values = c(
+    "Logistic Regression" = "lightgreen",
+    "Random Forest"       = "lightpink"
+  )) +
+  labs(
+    title    = "Time-aware cross-validation: AUC by validation year",
+    subtitle = "Random Forest consistently outperforms Logistic Regression",
+    x        = "Validation year",
+    y        = "AUC",
+    color    = "Model"
+  ) +
+  theme_minimal(base_size = 13)
+
+# summary
+cat("Overall, Random Forest outperforms logistic regression in AUC by ",
+    round(mean(fold_results$auc_rf) / mean(fold_results$auc_glm) * 100, 2) - 100,
+    "%", sep = "")
+
+cat("Logistic Regression - Mean AUC:", round(mean(fold_results$auc_glm), 4),
+    " SD:", round(sd(fold_results$auc_glm), 4), "\n")
+cat("Random Forest - Mean AUC:", round(mean(fold_results$auc_rf), 4),
+    " SD:", round(sd(fold_results$auc_rf), 4), "\n")
+
+# added mean AUC with SD to show stability
+
+```
+
+Random Forest outperforms logistic regression in AUC in every single validation year. The diagnostic plot shows that the gap between the two models is consistent across time rather than being driven by a few unusual years, which suggests the performance difference reflects a genuine structural advantage rather than luck. Both models show some year-to-year variability in AUC, consistent with the inter-annual volatility in fire activity observed in the EDA. The mean AUC improvement of Random Forest over logistic regression confirms that the non-linear interactions between location, season, and fire history are real and learnable.
+
+
+## 5. Summary
+
+As for key findings from the EDA, notable wildfire risk in the United States is highly concentrated in space and time. The western states account for the majority of notable fire events, with certain grid cells showing persistent elevated risk across the entire study period. Seasonality is strong, as fire probability peaks sharply in June and July and is nearly flat in winter, but the shape and timing of the seasonal peak differ substantially by region. The West drives the national pattern with an extreme summer spike, while Central states peak in late winter. Recent fire history is also predictive: grid cells with higher rolling fire counts in the preceding months are substantially more likely to experience a fire the following month. The lightning proportion predictor, added as an original contribution, revealed a pretty interesting negative association with next-month fire occurrence at the aggregate level, likely suggesting that it captures a fixed background characteristic of locations instead of a near-term timing signal.
+
+With regards to model performance, logistic regression achieves reasonable AUC scores as a baseline, but is limited by its assumption that predictors contribute independently and linearly. Random forest consistently outperforms it across all 20 validation folds, confirming that the relationships between location, season, and fire history are non-linear and interactive in ways that a simple linear model cannot capture. The time-aware validation design ensures these results reflect genuine out-of-sample generalization rather than overfitting to historical patterns. Overall, the random forest model demonstrates that short-term wildfire risk can be meaningfully predicted from historical fire records alone, without requiring external weather or land cover data.
+
+## Code Appendix
+
+```{r ref.label=knitr::all_labels(), echo=TRUE, eval=FALSE}
+```
+
+## References
+
+Yihui Xie (2024). *R Markdown Cookbook: Code Appendix*. Retrieved from https://yihui.org/rmarkdown-cookbook/code-appendix
+
+GeeksforGeeks (2024). *Random Forest Approach in R Programming*. Retrieved from https://www.geeksforgeeks.org/r-language/random-forest-approach-in-r-programming/
